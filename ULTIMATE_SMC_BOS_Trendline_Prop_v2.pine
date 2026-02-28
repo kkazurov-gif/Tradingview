@@ -1,0 +1,503 @@
+//@version=5
+strategy("ULTIMATE SMC BOS + Trendline (Stable High-PnL)",
+     overlay = true,
+     pyramiding = 2,
+     initial_capital = 600,
+     currency = currency.USD,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.1,
+     slippage = 10,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 33.333,
+     margin_long = 50,
+     margin_short = 50)
+
+// =====================================================
+// ================= INPUTS ============================
+// =====================================================
+
+swingLength      = input.int(66, "Swing Structure Length", minval = 10)
+trendlineLength  = input.int(6, "Trendline Pivot Length", minval = 5)
+slopeMultiplier  = input.float(0.5, "Trendline Slope Multiplier", step = 0.1)
+
+volumeLength     = input.int(2, "Volume SMA Length", minval = 1)
+atrLength        = input.int(2, "ATR Length", minval = 1)
+atrBufferMult    = input.float(12.4, "ATR Stop Buffer Multiplier", step = 0.1)
+rrTarget         = input.float(2.2, "Reward : Risk", minval = 1.0, step = 0.1)
+
+useAcad4hExit   = input.bool(true, "Use ACAD 4H Exit Signal")
+acadTf          = input.timeframe("240", "ACAD Exit Timeframe")
+useAcadSoftExit = input.bool(true, "Use Soft ACAD Exit (partial)")
+acadSoftQtyPct  = input.float(10.0, "Soft Exit Qty %", minval = 1.0, maxval = 100.0, step = 1.0)
+acadMinRForExit = input.float(1.25, "Min R Profit For ACAD Exit", minval = 0.0, step = 0.1)
+
+useScaleOut      = input.bool(true, "Use Progressive Partial TP")
+scaleTp1Pct      = input.float(1.0, "Partial TP1 Distance % from Entry", minval = 0.1, step = 0.1)
+scaleTp1QtyPct   = input.float(5.0, "Partial TP1 Close %", minval = 1.0, maxval = 100.0, step = 1.0)
+scaleTp2Pct      = input.float(5.7, "Partial TP2 Distance % from Entry", minval = 0.1, step = 0.1)
+scaleTp2QtyPct   = input.float(5.0, "Partial TP2 Close % (of remaining)", minval = 1.0, maxval = 100.0, step = 1.0)
+scaleTp3Pct      = input.float(7.8, "Partial TP3 Distance % from Entry", minval = 0.1, step = 0.1)
+scaleTp3QtyPct   = input.float(5.0, "Partial TP3 Close % (of remaining)", minval = 1.0, maxval = 100.0, step = 1.0)
+
+useAddOnAfterTp1 = input.bool(true, "Use Add-On After TP1 Retrace")
+addOnRetracePct  = input.float(2.1, "Add-On Retrace % from TP1", minval = 0.1, step = 0.1)
+addOnQtyPctInit  = input.float(50.0, "Add-On Qty % of Initial Entry", minval = 1.0, maxval = 200.0, step = 1.0)
+addOnMinBarsAfterTp1 = input.int(2, "Add-On Min Bars After TP1", minval = 0, maxval = 100)
+addOnMinBarsAfterBaseEntry = input.int(2, "Add-On Min Bars After Base Entry", minval = 0, maxval = 100)
+useAddOnAtrFilter = input.bool(true, "Use ATR% Filter For Add-On")
+addOnMaxAtrPct = input.float(0.9, "Add-On Max ATR%", minval = 0.1, step = 0.1)
+addOnFastTpPct = input.float(5.7, "Add-On Fast TP %", minval = 0.1, step = 0.1)
+addOnFastSlPct = input.float(1.0, "Add-On Fast SL %", minval = 0.1, step = 0.1)
+usePostAddOnPartialLock = input.bool(true, "Use Post Add-On Partial Lock")
+postAddOnTriggerPct = input.float(1.5, "Post Add-On Trigger %", minval = 0.1, step = 0.1)
+postAddOnClosePct = input.float(25.0, "Post Add-On Close %", minval = 1.0, maxval = 100.0, step = 1.0)
+
+useHybridTrendEntryFilter = input.bool(false, "Use Hybrid Green/White HTF Filter For Entries")
+useHybridTrendSoftExit = input.bool(false, "Use Hybrid Trend Flip Soft Exit")
+useHybridTrendBlockAddon = input.bool(false, "Block Add-On Against Hybrid HTF Trend")
+hybridTf = input.timeframe("240", "Hybrid HTF Filter Timeframe")
+hybridGreenLen = input.int(9, "Hybrid Green Length", minval = 1)
+hybridWhiteLen = input.int(34, "Hybrid White Length", minval = 1)
+hybridMinGap = input.float(2.0, "Hybrid Min Gap (Green-White)", minval = 0.0, step = 0.1)
+hybridHoldBars = input.int(2, "Hybrid Hold Bars", minval = 1, maxval = 20)
+hybridSoftExitQty = input.float(20.0, "Hybrid Soft Exit Qty %", minval = 1.0, maxval = 100.0, step = 1.0)
+
+sessionInput     = input.session("0000-2030", "Trading Session (ALL DAY)")
+
+// =====================================================
+// ================= SESSION FILTER ====================
+// =====================================================
+
+inSession = not na(time(timeframe.period, sessionInput))
+
+hybridGreenHtf = request.security(syminfo.tickerid, hybridTf, ta.rsi(close, hybridGreenLen), barmerge.gaps_off, barmerge.lookahead_off)
+hybridWhiteHtf = request.security(syminfo.tickerid, hybridTf, ta.rsi(close, hybridWhiteLen), barmerge.gaps_off, barmerge.lookahead_off)
+hybridBullRaw = (hybridGreenHtf - hybridWhiteHtf) >= hybridMinGap
+hybridBearRaw = (hybridWhiteHtf - hybridGreenHtf) >= hybridMinGap
+
+var int hybridBullStreak = 0
+var int hybridBearStreak = 0
+hybridBullStreak := hybridBullRaw ? hybridBullStreak + 1 : 0
+hybridBearStreak := hybridBearRaw ? hybridBearStreak + 1 : 0
+
+hybridBullReady = hybridBullStreak >= hybridHoldBars
+hybridBearReady = hybridBearStreak >= hybridHoldBars
+hybridBullFlipConfirmed = hybridBullReady and not hybridBullReady[1]
+hybridBearFlipConfirmed = hybridBearReady and not hybridBearReady[1]
+
+allowLongByHybrid = not useHybridTrendEntryFilter or hybridBullReady
+allowShortByHybrid = not useHybridTrendEntryFilter or hybridBearReady
+
+// =====================================================
+// ================= SMART MONEY BOS ===================
+// =====================================================
+
+ph = ta.pivothigh(swingLength, swingLength)
+pl = ta.pivotlow(swingLength, swingLength)
+
+var float lastSwingHigh = na
+var float lastSwingLow  = na
+
+if not na(ph)
+    lastSwingHigh := ph
+
+if not na(pl)
+    lastSwingLow := pl
+
+var int structureBias = 0
+var bool highBroken = false
+var bool lowBroken  = false
+
+if not na(lastSwingHigh) and close > lastSwingHigh and not highBroken
+    structureBias := 1
+    highBroken := true
+    lowBroken := false
+
+if not na(lastSwingLow) and close < lastSwingLow and not lowBroken
+    structureBias := -1
+    lowBroken := true
+    highBroken := false
+
+// =====================================================
+// ================= TRENDLINE SYSTEM ==================
+// =====================================================
+
+ph_tl = ta.pivothigh(trendlineLength, trendlineLength)
+pl_tl = ta.pivotlow(trendlineLength, trendlineLength)
+
+var float upper = na
+var float lower = na
+var float slope_ph = 0.0
+var float slope_pl = 0.0
+
+atrSlope = ta.atr(trendlineLength) / trendlineLength * slopeMultiplier
+
+if not na(ph_tl)
+    slope_ph := atrSlope
+    upper := ph_tl
+else
+    upper := upper - slope_ph
+
+if not na(pl_tl)
+    slope_pl := atrSlope
+    lower := pl_tl
+else
+    lower := lower + slope_pl
+
+longBreak  = close > upper and close[1] <= upper[1]
+shortBreak = close < lower and close[1] >= lower[1]
+
+// =====================================================
+// ================= FILTERS ===========================
+// =====================================================
+
+volMA = ta.sma(volume, volumeLength)
+volumeFilter = volume > volMA
+atrValue = ta.atr(atrLength)
+
+canTrade = inSession
+
+longCondition =
+     structureBias == 1 and
+     longBreak and
+     volumeFilter and
+     canTrade and
+     not na(lastSwingLow) and
+     strategy.position_size <= 0 and
+     allowLongByHybrid
+
+shortCondition =
+     structureBias == -1 and
+     shortBreak and
+     volumeFilter and
+     canTrade and
+     not na(lastSwingHigh) and
+     strategy.position_size >= 0 and
+     allowShortByHybrid
+
+
+// =====================================================
+// ================= ACAD 4H EXIT ======================
+// =====================================================
+
+transform(src, mult) =>
+    tmp = (src / 100 - 0.5) * 2
+    mult * 100 * ((tmp > 0 ? 1 : -1) * math.pow(math.abs(tmp), 0.75))
+
+acadTpSignal() =>
+    MFI_LEN = 7
+    STOCH_K = 2
+    STOCH_D = 5
+    STOCH_WEIGHT = 0.4
+    mfiWeight = 0.4
+    smoothLen = 2
+    rsiLen = 14
+    UP_BORDER = 50.0
+    DN_BORDER = -50.0
+
+    rsiSrc = hlc3
+    mfi = ta.mfi(rsiSrc, MFI_LEN)
+    rsi = ta.rsi(rsiSrc, rsiLen)
+    stoch = ta.sma(ta.stoch(rsi, rsi, rsi, rsiLen), STOCH_K)
+
+    signal = (rsi + mfiWeight * mfi + STOCH_WEIGHT * stoch) / (1 + mfiWeight + STOCH_WEIGHT)
+    avg = transform(ta.ema(signal, smoothLen), 1)
+
+    var float lastIndPh = 0.0
+    var float lastIndPl = 0.0
+    var int lastIndPhNdx = 0
+    var int lastIndPlNdx = 0
+    var int lastSigBar = 0
+
+    indPh = ta.pivothigh(avg, 5, 5)
+    indPl = ta.pivotlow(avg, 5, 5)
+
+    if not na(indPh)
+        lastIndPh := indPh
+        lastIndPhNdx := bar_index - 5
+    if not na(indPl)
+        lastIndPl := indPl
+        lastIndPlNdx := bar_index - 5
+
+    barsFromPh = math.max(1, bar_index - lastIndPhNdx)
+    barsFromPl = math.max(1, bar_index - lastIndPlNdx)
+    speedH = (avg - lastIndPh) / barsFromPh
+    speedL = (avg - lastIndPl) / barsFromPl
+
+    sellSigRule = avg > UP_BORDER and avg > avg[2] and speedH < speedH[1] and (bar_index - lastSigBar >= 10)
+    buySigRule = avg < DN_BORDER and avg < avg[2] and speedL > speedL[1] and (bar_index - lastSigBar >= 10)
+
+    if sellSigRule or buySigRule
+        lastSigBar := bar_index
+
+    buySigRule ? 1 : sellSigRule ? -1 : 0
+
+acadSig = request.security(syminfo.tickerid, acadTf, acadTpSignal(), barmerge.gaps_off, barmerge.lookahead_off)
+acadBullExit = acadSig == 1 and acadSig[1] != 1
+acadBearExit = acadSig == -1 and acadSig[1] != -1
+
+// =====================================================
+// ================= EXECUTION =========================
+// =====================================================
+
+var float longRiskAtEntry = na
+var float shortRiskAtEntry = na
+var bool longTp1Done = false
+var bool longTp2Done = false
+var bool shortTp1Done = false
+var bool shortTp2Done = false
+var bool longTp3Done = false
+var bool shortTp3Done = false
+var bool longAddOnDone = false
+var bool shortAddOnDone = false
+var float longTp1HitPrice = na
+var float shortTp1HitPrice = na
+var float longInitQty = na
+var float shortInitQty = na
+var float longStopPrice = na
+var float longTakeProfitPrice = na
+var float shortStopPrice = na
+var float shortTakeProfitPrice = na
+var int longTp1BarIndex = na
+var int shortTp1BarIndex = na
+var float longAddOnEntryPrice = na
+var float shortAddOnEntryPrice = na
+var int longBaseEntryBarIndex = na
+var int shortBaseEntryBarIndex = na
+var bool longPostAddOnLockDone = false
+var bool shortPostAddOnLockDone = false
+
+longR = strategy.position_size > 0 and not na(longRiskAtEntry) and longRiskAtEntry > 0 ? (close - strategy.position_avg_price) / longRiskAtEntry : na
+shortR = strategy.position_size < 0 and not na(shortRiskAtEntry) and shortRiskAtEntry > 0 ? (strategy.position_avg_price - close) / shortRiskAtEntry : na
+atrPct = close != 0 ? (atrValue / close) * 100.0 : 0.0
+
+if not na(longAddOnEntryPrice)
+    longAddOnTpPrice = longAddOnEntryPrice * (1 + addOnFastTpPct / 100.0)
+    longAddOnSlPrice = longAddOnEntryPrice * (1 - addOnFastSlPct / 100.0)
+    strategy.exit("LONG_ADDON FAST", from_entry = "LONG_ADDON", stop = longAddOnSlPrice, limit = longAddOnTpPrice)
+
+if not na(shortAddOnEntryPrice)
+    shortAddOnTpPrice = shortAddOnEntryPrice * (1 - addOnFastTpPct / 100.0)
+    shortAddOnSlPrice = shortAddOnEntryPrice * (1 + addOnFastSlPct / 100.0)
+    strategy.exit("SHORT_ADDON FAST", from_entry = "SHORT_ADDON", stop = shortAddOnSlPrice, limit = shortAddOnTpPrice)
+
+
+if useAcad4hExit and strategy.position_size < 0 and acadBullExit
+    if shortR >= acadMinRForExit
+        if useAcadSoftExit
+            strategy.close("SHORT", qty_percent = acadSoftQtyPct, comment = "ACAD 4H Soft Exit")
+        else
+            strategy.close("SHORT", comment = "ACAD 4H Exit")
+
+if useAcad4hExit and strategy.position_size > 0 and acadBearExit
+    if longR >= acadMinRForExit
+        if useAcadSoftExit
+            strategy.close("LONG", qty_percent = acadSoftQtyPct, comment = "ACAD 4H Soft Exit")
+        else
+            strategy.close("LONG", comment = "ACAD 4H Exit")
+
+if useHybridTrendSoftExit and strategy.position_size > 0 and hybridBearFlipConfirmed
+    strategy.close("LONG", qty_percent = hybridSoftExitQty, comment = "Hybrid Trend Flip Soft Exit")
+
+if useHybridTrendSoftExit and strategy.position_size < 0 and hybridBullFlipConfirmed
+    strategy.close("SHORT", qty_percent = hybridSoftExitQty, comment = "Hybrid Trend Flip Soft Exit")
+
+if useScaleOut and strategy.position_size > 0
+    longTp1Price = strategy.position_avg_price * (1 + scaleTp1Pct / 100.0)
+    longTp2Price = strategy.position_avg_price * (1 + scaleTp2Pct / 100.0)
+    longTp3Price = strategy.position_avg_price * (1 + scaleTp3Pct / 100.0)
+
+    if not longTp1Done and close >= longTp1Price
+        strategy.close("LONG", qty_percent = scaleTp1QtyPct, comment = "Partial TP1")
+        longTp1Done := true
+        longTp1HitPrice := longTp1Price
+        longTp1BarIndex := bar_index
+    else if longTp1Done and not longTp2Done and close >= longTp2Price
+        strategy.close("LONG", qty_percent = scaleTp2QtyPct, comment = "Partial TP2")
+        longTp2Done := true
+    else if longTp2Done and not longTp3Done and close >= longTp3Price
+        strategy.close("LONG", qty_percent = scaleTp3QtyPct, comment = "Partial TP3")
+        longTp3Done := true
+
+if useScaleOut and strategy.position_size < 0
+    shortTp1Price = strategy.position_avg_price * (1 - scaleTp1Pct / 100.0)
+    shortTp2Price = strategy.position_avg_price * (1 - scaleTp2Pct / 100.0)
+    shortTp3Price = strategy.position_avg_price * (1 - scaleTp3Pct / 100.0)
+
+    if not shortTp1Done and close <= shortTp1Price
+        strategy.close("SHORT", qty_percent = scaleTp1QtyPct, comment = "Partial TP1")
+        shortTp1Done := true
+        shortTp1HitPrice := shortTp1Price
+        shortTp1BarIndex := bar_index
+    else if shortTp1Done and not shortTp2Done and close <= shortTp2Price
+        strategy.close("SHORT", qty_percent = scaleTp2QtyPct, comment = "Partial TP2")
+        shortTp2Done := true
+    else if shortTp2Done and not shortTp3Done and close <= shortTp3Price
+        strategy.close("SHORT", qty_percent = scaleTp3QtyPct, comment = "Partial TP3")
+        shortTp3Done := true
+
+if usePostAddOnPartialLock and strategy.position_size > 0 and longAddOnDone and not longPostAddOnLockDone and not na(longAddOnEntryPrice)
+    longPostAddOnTriggerPrice = longAddOnEntryPrice * (1 + postAddOnTriggerPct / 100.0)
+    if close >= longPostAddOnTriggerPrice
+        strategy.close("LONG", qty_percent = postAddOnClosePct, comment = "Post Add-On Partial Lock")
+        longPostAddOnLockDone := true
+
+if usePostAddOnPartialLock and strategy.position_size < 0 and shortAddOnDone and not shortPostAddOnLockDone and not na(shortAddOnEntryPrice)
+    shortPostAddOnTriggerPrice = shortAddOnEntryPrice * (1 - postAddOnTriggerPct / 100.0)
+    if close <= shortPostAddOnTriggerPrice
+        strategy.close("SHORT", qty_percent = postAddOnClosePct, comment = "Post Add-On Partial Lock")
+        shortPostAddOnLockDone := true
+
+if useAddOnAfterTp1 and strategy.position_size > 0 and longTp1Done and not longAddOnDone and not na(longTp1HitPrice) and not na(longInitQty) and (not useHybridTrendBlockAddon or hybridBullReady)
+    longRetraceTrigger = longTp1HitPrice * (1 - addOnRetracePct / 100.0)
+    longBarsOk = na(longTp1BarIndex) ? true : (bar_index - longTp1BarIndex >= addOnMinBarsAfterTp1)
+    longBaseBarsOk = na(longBaseEntryBarIndex) ? true : (bar_index - longBaseEntryBarIndex >= addOnMinBarsAfterBaseEntry)
+    longAtrOk = not useAddOnAtrFilter or atrPct <= addOnMaxAtrPct
+    if close <= longRetraceTrigger and longBarsOk and longBaseBarsOk and longAtrOk
+        longAddQty = longInitQty * addOnQtyPctInit / 100.0
+        if longAddQty > 0
+            strategy.entry("LONG_ADDON", strategy.long, qty = longAddQty)
+            longAddOnDone := true
+            longAddOnEntryPrice := close
+            longPostAddOnLockDone := false
+
+if useAddOnAfterTp1 and strategy.position_size < 0 and shortTp1Done and not shortAddOnDone and not na(shortTp1HitPrice) and not na(shortInitQty) and (not useHybridTrendBlockAddon or hybridBearReady)
+    shortRetraceTrigger = shortTp1HitPrice * (1 + addOnRetracePct / 100.0)
+    shortBarsOk = na(shortTp1BarIndex) ? true : (bar_index - shortTp1BarIndex >= addOnMinBarsAfterTp1)
+    shortBaseBarsOk = na(shortBaseEntryBarIndex) ? true : (bar_index - shortBaseEntryBarIndex >= addOnMinBarsAfterBaseEntry)
+    shortAtrOk = not useAddOnAtrFilter or atrPct <= addOnMaxAtrPct
+    if close >= shortRetraceTrigger and shortBarsOk and shortBaseBarsOk and shortAtrOk
+        shortAddQty = shortInitQty * addOnQtyPctInit / 100.0
+        if shortAddQty > 0
+            strategy.entry("SHORT_ADDON", strategy.short, qty = shortAddQty)
+            shortAddOnDone := true
+            shortAddOnEntryPrice := close
+            shortPostAddOnLockDone := false
+
+if longCondition
+    entryPrice = close
+    stopLoss   = lastSwingLow - (atrValue * atrBufferMult)
+    risk       = entryPrice - stopLoss
+    takeProfit = entryPrice + (risk * rrTarget)
+
+    if risk > 0
+        longTp1Done := false
+        longTp2Done := false
+        longTp3Done := false
+        longAddOnDone := false
+        longTp1HitPrice := na
+        longTp1BarIndex := na
+        longAddOnEntryPrice := na
+        longBaseEntryBarIndex := bar_index
+        strategy.entry("LONG", strategy.long)
+        longRiskAtEntry := risk
+        longStopPrice := stopLoss
+        longTakeProfitPrice := takeProfit
+        strategy.exit("LONG TP/SL", from_entry = "LONG", stop = stopLoss, limit = takeProfit)
+
+if shortCondition
+    entryPrice = close
+    stopLoss   = lastSwingHigh + (atrValue * atrBufferMult)
+    risk       = stopLoss - entryPrice
+    takeProfit = entryPrice - (risk * rrTarget)
+
+    if risk > 0
+        shortTp1Done := false
+        shortTp2Done := false
+        shortTp3Done := false
+        shortAddOnDone := false
+        shortTp1HitPrice := na
+        shortTp1BarIndex := na
+        shortAddOnEntryPrice := na
+        shortBaseEntryBarIndex := bar_index
+        strategy.entry("SHORT", strategy.short)
+        shortRiskAtEntry := risk
+        shortStopPrice := stopLoss
+        shortTakeProfitPrice := takeProfit
+        strategy.exit("SHORT TP/SL", from_entry = "SHORT", stop = stopLoss, limit = takeProfit)
+
+if strategy.position_size == 0
+    longRiskAtEntry := na
+    shortRiskAtEntry := na
+    longTp1Done := false
+    longTp2Done := false
+    shortTp1Done := false
+    shortTp2Done := false
+    longTp3Done := false
+    shortTp3Done := false
+    longAddOnDone := false
+    shortAddOnDone := false
+    longTp1HitPrice := na
+    shortTp1HitPrice := na
+    longInitQty := na
+    shortInitQty := na
+    longStopPrice := na
+    longTakeProfitPrice := na
+    shortStopPrice := na
+    shortTakeProfitPrice := na
+    longTp1BarIndex := na
+    shortTp1BarIndex := na
+    longAddOnEntryPrice := na
+    shortAddOnEntryPrice := na
+    longBaseEntryBarIndex := na
+    shortBaseEntryBarIndex := na
+    longPostAddOnLockDone := false
+    shortPostAddOnLockDone := false
+
+if strategy.position_size > 0 and strategy.position_size[1] <= 0
+    longTp1Done := false
+    longTp2Done := false
+    longTp3Done := false
+    longAddOnDone := false
+    longTp1HitPrice := na
+    longTp1BarIndex := na
+    longAddOnEntryPrice := na
+    longInitQty := math.abs(strategy.position_size)
+    longBaseEntryBarIndex := bar_index
+    longPostAddOnLockDone := false
+
+if strategy.position_size < 0 and strategy.position_size[1] >= 0
+    shortTp1Done := false
+    shortTp2Done := false
+    shortTp3Done := false
+    shortAddOnDone := false
+    shortTp1HitPrice := na
+    shortTp1BarIndex := na
+    shortAddOnEntryPrice := na
+    shortInitQty := math.abs(strategy.position_size)
+    shortBaseEntryBarIndex := bar_index
+    shortPostAddOnLockDone := false
+
+// =====================================================
+// ================= DASHBOARD =========================
+// =====================================================
+
+var table dashboard = table.new(position.top_right, 2, 4, border_width = 1)
+
+totalTrades = strategy.closedtrades
+wins = strategy.wintrades
+winRate = totalTrades > 0 ? (wins / totalTrades) * 100 : 0
+netProfit = strategy.netprofit
+
+if barstate.islast
+    table.cell(dashboard, 0, 0, "Performance Dashboard", text_color = color.white, bgcolor = color.black)
+    table.cell(dashboard, 1, 0, "ACTIVE")
+
+    table.cell(dashboard, 0, 1, "Total Trades")
+    table.cell(dashboard, 1, 1, str.tostring(totalTrades))
+
+    table.cell(dashboard, 0, 2, "Win Rate")
+    table.cell(dashboard, 1, 2, str.tostring(winRate, "#.##") + "%")
+
+    table.cell(dashboard, 0, 3, "Net Profit")
+    table.cell(dashboard, 1, 3, str.tostring(netProfit, "#.##"))
+
+// =====================================================
+// ================= VISUALS ===========================
+// =====================================================
+
+plot(upper, "Upper Trendline", color = color.red)
+plot(lower, "Lower Trendline", color = color.green)
+
+bgcolor(structureBias == 1 ? color.new(color.green, 92) :
+       structureBias == -1 ? color.new(color.red, 92) : na)
